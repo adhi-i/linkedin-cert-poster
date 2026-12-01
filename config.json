@@ -1,0 +1,18 @@
+{
+  "certificates_dir": "./certificates",
+  "review_mode": true,
+  "delay_between_posts_seconds": 45,
+  "default_tags": [
+    "#ContinuousLearning",
+    "#Certification",
+    "#ProfessionalDevelopment",
+    "#Upskilling",
+    "#Achievement",
+    "#CareerGrowth"
+  ],
+  "caption_templates": [
+    "🎓 Excited to share that I have earned the certification for **{title}**{issuer_phrase}!\n\nKey Highlights & Takeaways:\n✅ Mastered core principles and practical workflows\n✅ Strengthened hands-on problem-solving skills\n✅ Prepared to apply these methodologies to real-world projects\n\nContinuous learning is key to staying ahead in technology and engineering. Looking forward to putting this knowledge to work! 🚀\n\n{tags}",
+    "🚀 Milestone Achieved: Completed **{title}**{issuer_phrase}!\n\nThe journey of upskilling never stops. Investing time in deepening expertise and learning emerging industry practices is always rewarding.\n\nThank you to everyone who shared advice and learning resources along the way! 💡\n\n{tags}",
+    "🌟 Proud to add another credential to my learning journey: **{title}**{issuer_phrase}!\n\nExpanding knowledge step by step and staying curious. Onto the next milestone! 🎯\n\nWhat are your favorite resources or practices related to {title}? Would love to hear your insights below! 👇\n\n{tags}"
+  ]
+}

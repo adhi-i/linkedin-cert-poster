@@ -1,0 +1,19 @@
+# Sensitive browser session & cookies (NEVER commit)
+linkedin_profile/
+
+# Personal certificates & archive
+certificates/*
+!certificates/.gitkeep
+
+# Personal logs & tracking
+poster.log
+posted_log.json
+captions.json
+
+# Python cache & environment
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
