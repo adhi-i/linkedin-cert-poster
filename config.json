@@ -2,6 +2,12 @@
   "certificates_dir": "./certificates",
   "review_mode": true,
   "delay_between_posts_seconds": 45,
+  "schedule_hour": 9,
+  "schedule_interval_days": 1,
+  "add_to_profile": false,
+  "ai_enabled": false,
+  "ai_tone": "professional",
+  "gemini_model": "gemini-2.5-flash",
   "default_tags": [
     "#ContinuousLearning",
     "#Certification",

@@ -5,8 +5,12 @@ import json
 import time
 import shutil
 import random
+import hashlib
 import logging
 import argparse
+import urllib.request
+import urllib.error
+from datetime import datetime, timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -32,11 +36,36 @@ except ImportError:
     PYPDF_AVAILABLE = False
 
 try:
-    import winocr
     from PIL import Image
-    OCR_AVAILABLE = True
+    PIL_AVAILABLE = True
 except ImportError:
-    OCR_AVAILABLE = False
+    PIL_AVAILABLE = False
+
+WINOCR_AVAILABLE = False
+RAPIDOCR_AVAILABLE = False
+TESSERACT_AVAILABLE = False
+_RAPIDOCR_ENGINE = None
+
+if sys.platform == "win32":
+    try:
+        import winocr
+        WINOCR_AVAILABLE = True
+    except ImportError:
+        pass
+
+try:
+    from rapidocr_onnxruntime import RapidOCR
+    RAPIDOCR_AVAILABLE = True
+except ImportError:
+    pass
+
+try:
+    import pytesseract
+    TESSERACT_AVAILABLE = True
+except ImportError:
+    pass
+
+OCR_AVAILABLE = PIL_AVAILABLE and (WINOCR_AVAILABLE or RAPIDOCR_AVAILABLE or TESSERACT_AVAILABLE)
 
 OCR_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 TEXT_CACHE = {}
@@ -139,6 +168,13 @@ def load_config():
         "certificates_dir": "./certificates",
         "review_mode": True,
         "delay_between_posts_seconds": 45,
+        "schedule_hour": 9,
+        "schedule_interval_days": 1,
+        "add_to_profile": False,
+        "ai_enabled": False,
+        "ai_tone": "professional",
+        "gemini_api_key": "",
+        "gemini_model": "gemini-2.5-flash",
         "default_tags": [
             "#ContinuousLearning",
             "#Certification",
@@ -160,6 +196,60 @@ def load_config():
         except Exception as e:
             log.warning(f"Could not read config.json ({e}), using default settings.")
     return default_config
+
+
+def compute_file_hash(file_path: Path) -> str:
+    """Computes SHA-256 hash of a file to detect duplicates regardless of filename."""
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def get_known_hashes(posted_log: dict) -> set[str]:
+    hashes = set()
+    for entry in posted_log.values():
+        if isinstance(entry, dict) and entry.get("sha256"):
+            hashes.add(entry["sha256"])
+    return hashes
+
+
+def backfill_posted_hashes(cert_dir: Path, posted_log: dict) -> bool:
+    """Ensures previously archived files in certificates/posted/ also have SHA-256 hashes recorded."""
+    posted_folder = cert_dir / "posted"
+    if not posted_folder.exists():
+        return False
+    updated = False
+    for filename, entry in posted_log.items():
+        if isinstance(entry, dict) and not entry.get("sha256"):
+            archived = posted_folder / filename
+            if archived.exists() and archived.is_file():
+                try:
+                    entry["sha256"] = compute_file_hash(archived)
+                    updated = True
+                except Exception:
+                    pass
+    if updated:
+        save_posted_log(posted_log)
+    return updated
+
+
+def is_file_posted(file_path: Path, posted_log: dict, known_hashes: set[str] = None) -> bool:
+    """Checks both filename and SHA-256 content hash against posted_log."""
+    if file_path.name in posted_log:
+        return True
+    if known_hashes is None:
+        known_hashes = get_known_hashes(posted_log)
+    if known_hashes:
+        try:
+            file_hash = compute_file_hash(file_path)
+            if file_hash in known_hashes:
+                log.info(f"🛡️ Duplicate content detected (renamed copy of already-posted certificate): {file_path.name}")
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def load_posted_log():
@@ -190,6 +280,14 @@ def load_custom_captions():
     return {}
 
 
+def save_custom_captions(captions_data: dict):
+    try:
+        with open(CAPTIONS_PATH, "w", encoding="utf-8") as f:
+            json.dump(captions_data, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        log.warning(f"Could not save captions.json: {e}")
+
+
 def clean_title_from_filename(filename: str) -> str:
     name_without_ext = Path(filename).stem
     name_without_ext = re.sub(r"(?i)\b(jpeg|jpg|png|pdf)\b", "", name_without_ext)
@@ -204,8 +302,48 @@ def clean_title_from_filename(filename: str) -> str:
     return " ".join(words) if words else "New Certification"
 
 
+def clean_ocr_text(raw_text: str) -> str:
+    """Normalizes whitespace and repairs common OCR misreads."""
+    if not raw_text:
+        return ""
+    cleaned = re.sub(r"\s+", " ", raw_text).strip()
+    # Fix OCR mistaking uppercase 'AI' for 'Al' in technical contexts
+    cleaned = re.sub(
+        r"\bAl(?=\s+(?:for|in|and|with|powered|driven|based|systems|tools|models|learning|energy|tech|solutions|essentials|fundamentals)\b)",
+        "AI",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?:\+|'|1)1?EEE\b", "IEEE", cleaned)
+    cleaned = re.sub(r"\bCERTICATE\b", "CERTIFICATE", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bST\.?\s*[)!]OSEPH['’]?s\b", "St. Joseph's", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bHODI\b", "HOD", cleaned)
+    return cleaned
+
+
+def _run_winocr(file_path: Path) -> str:
+    img = Image.open(str(file_path))
+    future = OCR_EXECUTOR.submit(winocr.recognize_pil_sync, img)
+    res = future.result(timeout=30)
+    return res.get("text", "") if isinstance(res, dict) else ""
+
+
+def _run_rapidocr(file_path: Path) -> str:
+    global _RAPIDOCR_ENGINE
+    if _RAPIDOCR_ENGINE is None:
+        _RAPIDOCR_ENGINE = RapidOCR()
+    result, _ = _RAPIDOCR_ENGINE(str(file_path))
+    if not result:
+        return ""
+    return " ".join([line[1] for line in result if len(line) >= 2 and line[1]])
+
+
+def _run_tesseract(file_path: Path) -> str:
+    img = Image.open(str(file_path))
+    return pytesseract.image_to_string(img)
+
+
 def extract_text_from_file(file_path: Path) -> str:
-    """Extracts raw text from PDF documents or image files using OCR with worker thread & caching."""
+    """Extracts raw text from PDF documents or images using cross-platform OCR + caching."""
     cache_key = (str(file_path.resolve()), file_path.stat().st_mtime)
     if cache_key in TEXT_CACHE:
         return TEXT_CACHE[cache_key]
@@ -219,27 +357,35 @@ def extract_text_from_file(file_path: Path) -> str:
             for page in reader.pages[:3]:
                 text = page.extract_text() or ""
                 full_text += " " + text
-            TEXT_CACHE[cache_key] = full_text
-            return full_text
+            cleaned = clean_ocr_text(full_text)
+            if len(cleaned) >= 15:
+                TEXT_CACHE[cache_key] = cleaned
+                return cleaned
         except Exception as e:
             log.warning(f"PDF extraction error on {file_path.name}: {e}")
 
     if ext in {".png", ".jpg", ".jpeg", ".webp"} and OCR_AVAILABLE:
-        try:
-            log.info(f"🔍 Reading certificate text with OCR from: {file_path.name}...")
-            img = Image.open(str(file_path))
-            # Run OCR in isolated thread pool to prevent collisions with running event loops (e.g. Playwright)
-            future = OCR_EXECUTOR.submit(winocr.recognize_pil_sync, img)
-            res = future.result(timeout=30)
-            text = res.get("text", "") if isinstance(res, dict) else ""
-            if text:
-                log.info(f"   ✅ OCR read {len(text)} characters from {file_path.name}.")
-                TEXT_CACHE[cache_key] = text
-                return text
-            else:
-                log.warning(f"   ⚠️ OCR returned empty text for {file_path.name}.")
-        except Exception as e:
-            log.warning(f"   ⚠️ Image OCR error on {file_path.name}: {e}")
+        backends = []
+        if WINOCR_AVAILABLE:
+            backends.append(("Windows OCR", _run_winocr))
+        if RAPIDOCR_AVAILABLE:
+            backends.append(("RapidOCR", _run_rapidocr))
+        if TESSERACT_AVAILABLE:
+            backends.append(("Tesseract OCR", _run_tesseract))
+
+        for backend_name, runner in backends:
+            try:
+                log.info(f"🔍 Reading certificate text with {backend_name} from: {file_path.name}...")
+                raw = runner(file_path)
+                cleaned = clean_ocr_text(raw)
+                if cleaned:
+                    log.info(f"   ✅ {backend_name} read {len(cleaned)} characters from {file_path.name}.")
+                    TEXT_CACHE[cache_key] = cleaned
+                    return cleaned
+                else:
+                    log.warning(f"   ⚠️ {backend_name} returned empty text for {file_path.name}.")
+            except Exception as e:
+                log.warning(f"   ⚠️ {backend_name} error on {file_path.name}: {e}")
 
     TEXT_CACHE[cache_key] = ""
     return ""
@@ -277,7 +423,11 @@ def parse_certificate_info(raw_text: str):
 
     # 4. Course completion phrases (Coursera, Udemy, NPTEL, edX, etc.)
     if not title:
-        comp_m = re.search(r'(?:successfully\s+completing|successfully\s+completed|has\s+completed)\s+(?:the\s+course\s+|the\s+program\s+|\d+\s+total\s+hours\s+of\s+)?([^,\.\n]{4,85}?)(?:\s+an\s+online|\s+online\s+course|\s+with\s+a\s+consolidated|\s+authorized\s+by|\s+offered\s+through|\s+held|\s+organized|\.|$|\s+on\s+[A-Za-z]+\s+\d)', cleaned, re.IGNORECASE)
+        comp_m = re.search(
+            r'(?:successfully\s+completing|successfully\s+completed|has\s+completed)\s+(?:the\s+course\s+|the\s+program\s+|\d+\s+total\s+hours\s+of\s+)?([^,\.\n]{4,85}?)(?:\s+an\s+online|\s+online\s+course|\s+with\s+a\s+consolidated|\s+authorized\s+by|\s+offered\s+through|\s+on\s+(?:Coursera|Udemy|edX|NPTEL|LinkedIn|FutureLearn)\b|\s+held|\s+organized|\.|$|\s+on\s+[A-Za-z]+\s+\d)',
+            cleaned,
+            re.IGNORECASE,
+        )
         if comp_m:
             title = comp_m.group(1).strip()
 
@@ -366,12 +516,144 @@ def get_relevant_hashtags(title: str, base_tags: list, raw_text: str = "") -> li
     return tags[:9]
 
 
+MONTH_NAMES = {
+    "january": 1, "jan": 1,
+    "february": 2, "feb": 2,
+    "march": 3, "mar": 3,
+    "april": 4, "apr": 4,
+    "may": 5,
+    "june": 6, "jun": 6,
+    "july": 7, "jul": 7,
+    "august": 8, "aug": 8,
+    "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10,
+    "november": 11, "nov": 11,
+    "december": 12, "dec": 12,
+}
+
+
+def extract_issue_date_and_credential(raw_text: str) -> dict:
+    """Extracts issue month, issue year, credential ID, credential URL, speaker, and score from OCR text."""
+    cleaned = clean_ocr_text(raw_text)
+    issue_month = None
+    issue_year = None
+    credential_id = None
+    credential_url = None
+
+    # 1. Explicit Month + Year patterns (e.g. "October, 2026", "July 2026", "September 17 and 18, ... 2026")
+    month_pattern = r"\b(January|February|March|April|May|June|July|August|September|Sept|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b"
+    m_date = re.search(
+        month_pattern + r"[\s,\.\-A-Za-z0-9]{0,55}?\b(20\d{2})\b",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_date:
+        issue_month = MONTH_NAMES.get(m_date.group(1).lower())
+        issue_year = int(m_date.group(2))
+    else:
+        m_only_year = re.search(r"\b(20\d{2})\b", cleaned)
+        if m_only_year:
+            issue_year = int(m_only_year.group(1))
+        m_only_month = re.search(month_pattern, cleaned, re.IGNORECASE)
+        if m_only_month:
+            issue_month = MONTH_NAMES.get(m_only_month.group(1).lower())
+
+    # 2. Credential URL
+    url_m = re.search(r"(https?://[^\s,]+)", cleaned, re.IGNORECASE)
+    if url_m:
+        credential_url = url_m.group(1).rstrip(".")
+
+    # 3. Credential ID
+    id_m = re.search(
+        r"(?:credential\s*(?:id|no|number|#)|certificate\s*(?:id|no|number|#)|verify\s*code)\s*[:#\-]?\s*([A-Za-z0-9\-_]{5,40})",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if id_m:
+        credential_id = id_m.group(1).strip()
+
+    return {
+        "issue_month": issue_month,
+        "issue_year": issue_year,
+        "credential_id": credential_id,
+        "credential_url": credential_url,
+    }
+
+
+def generate_ai_caption_with_gemini(
+    raw_text: str,
+    title: str,
+    organizer: str,
+    roles: list,
+    tags_str: str,
+    tone: str,
+    is_bundle: bool,
+    config: dict,
+) -> str | None:
+    """Optionally calls Gemini API to polish OCR-derived LinkedIn captions. Returns None if unavailable."""
+    api_key = os.environ.get("GEMINI_API_KEY") or config.get("gemini_api_key", "")
+    if not api_key:
+        return None
+
+    model = config.get("gemini_model", "gemini-2.5-flash")
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+
+    tone_guide = {
+        "professional": "Confident, warm, polished professional LinkedIn post with 3 concise bullet takeaways and suitable emojis.",
+        "concise": "Short, punchy, scannable 3-5 line LinkedIn update with 2-3 emojis and zero fluff.",
+        "storytelling": "Engaging, reflective storytelling LinkedIn post highlighting growth, gratitude, and collaboration.",
+    }.get(tone, "Polished professional LinkedIn post with bullet takeaways.")
+
+    bundle_note = (
+        f"This post bundles {len(roles) if roles else 'multiple'} related certificates together. Roles/teams: {', '.join(roles)}."
+        if is_bundle
+        else "This is a single certificate post."
+    )
+
+    prompt = (
+        f"Write a LinkedIn post caption based ONLY on the facts below (do not invent institutions, skills, or names not supported by the certificate text).\n"
+        f"Tone: {tone_guide}\n"
+        f"Bundle info: {bundle_note}\n"
+        f"Detected Title: {title}\n"
+        f"Detected Organizer: {organizer or 'N/A'}\n"
+        f"OCR Text:\n{raw_text[:2000]}\n\n"
+        f"End the post with these hashtags:\n{tags_str}\n"
+        f"Return ONLY the final LinkedIn caption text ready to paste (no markdown code fences, no preamble)."
+    )
+
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.6, "maxOutputTokens": 450},
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        candidates = data.get("candidates", [])
+        if candidates:
+            parts = candidates[0].get("content", {}).get("parts", [])
+            text = "".join([p.get("text", "") for p in parts]).strip()
+            if text:
+                log.info(f"✨ Generated AI-polished caption ({tone} tone via {model}).")
+                return text
+    except Exception as e:
+        log.warning(f"AI caption generation unavailable ({e}); using offline template fallback.")
+    return None
+
+
 def extract_certificate_features(file_path: Path) -> dict:
-    """Universal feature extraction from OCR text: event, institution, roles, cert_type, tokens."""
+    """Universal feature extraction from OCR text: event, institution, roles, cert_type, dates, tokens."""
     text = extract_text_from_file(file_path)
-    cleaned = re.sub(r"\s+", " ", text).strip()
+    cleaned = clean_ocr_text(text)
 
     parsed_t, parsed_o = parse_certificate_info(cleaned)
+    extra = extract_issue_date_and_credential(cleaned)
 
     # Roles / Teams
     roles = []
@@ -418,12 +700,39 @@ def extract_certificate_features(file_path: Path) -> dict:
         "institution": parsed_o,
         "roles": roles,
         "cert_type": cert_type,
+        "issue_month": extra["issue_month"],
+        "issue_year": extra["issue_year"],
+        "credential_id": extra["credential_id"],
+        "credential_url": extra["credential_url"],
         "words": sig_words,
         "raw_text": cleaned
     }
 
 
-def generate_post_content_for_item(item: BatchItem, config: dict, custom_captions: dict):
+def _apply_tone_template(title: str, issuer_phrase: str, tags_str: str, tone: str, config: dict) -> str:
+    if tone == "concise":
+        return (
+            f"🎓 Completed **{title}**{issuer_phrase}!\n\n"
+            f"Grateful for the hands-on learning and new skills gained along the way. 🚀\n\n"
+            f"{tags_str}"
+        )
+    if tone == "storytelling":
+        return (
+            f"🌟 Every learning milestone opens a new perspective — thrilled to share **{title}**{issuer_phrase}!\n\n"
+            f"Taking time to explore concepts deeply, learn from practitioners, and connect theory with real-world engineering "
+            f"keeps the curiosity alive. Grateful to everyone supporting this journey! 💡🚀\n\n"
+            f"{tags_str}"
+        )
+    templates = config.get("caption_templates", [])
+    template = random.choice(templates) if templates else "🎓 Proud to have completed **{title}**{issuer_phrase}!\n\n{tags}"
+    return template.format(
+        title=title,
+        issuer_phrase=issuer_phrase,
+        tags=tags_str
+    )
+
+
+def generate_post_content_for_item(item: BatchItem, config: dict, custom_captions: dict, use_ai: bool = None, tone: str = None):
     # Check custom captions by item name or individual file names
     if item.name in custom_captions:
         entry = custom_captions[item.name]
@@ -436,6 +745,7 @@ def generate_post_content_for_item(item: BatchItem, config: dict, custom_caption
 
     # Extract features for all files in this item
     item_features = [extract_certificate_features(f) for f in item.files]
+    item.features = item_features
 
     # Combine text and tokens
     combined_raw_text = " ".join([ft["raw_text"] for ft in item_features])
@@ -464,8 +774,26 @@ def generate_post_content_for_item(item: BatchItem, config: dict, custom_caption
     all_tags = get_relevant_hashtags(event, base_tags, combined_raw_text)
     tags_str = " ".join(all_tags[:9])
 
+    ai_active = config.get("ai_enabled", False) if use_ai is None else use_ai
+    active_tone = (tone or config.get("ai_tone", "professional")).lower()
+    is_bundle = len(item.files) > 1
+
+    if ai_active:
+        ai_caption = generate_ai_caption_with_gemini(
+            raw_text=combined_raw_text,
+            title=event,
+            organizer=institution,
+            roles=all_roles,
+            tags_str=tags_str,
+            tone=active_tone,
+            is_bundle=is_bundle,
+            config=config,
+        )
+        if ai_caption:
+            return event, ai_caption
+
     # --- BUNDLE CAPTION LOGIC ---
-    if len(item.files) > 1:
+    if is_bundle:
         type_str = "Certificates"
         if all_types:
             first_t = all_types[0]
@@ -519,14 +847,7 @@ def generate_post_content_for_item(item: BatchItem, config: dict, custom_caption
     title = t if t else event
     organizer = o if o else institution
     issuer_phrase = f" organized by {organizer}" if organizer else ""
-
-    templates = config.get("caption_templates", [])
-    template = random.choice(templates) if templates else "🎓 Proud to have completed **{title}**{issuer_phrase}!\n\n{tags}"
-    caption = template.format(
-        title=title,
-        issuer_phrase=issuer_phrase,
-        tags=tags_str
-    )
+    caption = _apply_tone_template(title, issuer_phrase, tags_str, active_tone, config)
     return title, caption
 
 
@@ -661,16 +982,16 @@ def set_post_text(page, caption: str):
         print("\n📋 Caption is in your clipboard! Click into the post box and press [Ctrl+V].\n")
 
 
-def click_post_button(page):
-    """Clicks the blue Post button to publish and waits for the modal to close."""
-    post_btn = page.locator("button:has-text('Post')").first
+def click_post_button(page, button_text: str = "Post"):
+    """Clicks the primary action button ('Post' or 'Schedule') and waits for the modal to close."""
+    post_btn = page.locator(f"button:has-text('{button_text}')").first
     if post_btn.is_visible(timeout=5000):
         if not post_btn.is_enabled():
-            log.info("Post button is currently disabled. Waiting 2 seconds...")
+            log.info(f"{button_text} button is currently disabled. Waiting 2 seconds...")
             time.sleep(2)
         if post_btn.is_enabled():
             post_btn.click()
-            log.info("Clicked Post button. Waiting for LinkedIn to finish uploading...")
+            log.info(f"Clicked {button_text} button. Waiting for LinkedIn to finish...")
             try:
                 post_btn.wait_for(state="detached", timeout=20000)
                 log.info("Post modal closed successfully.")
@@ -680,20 +1001,180 @@ def click_post_button(page):
     return False
 
 
-def wait_for_user_approval_or_publish(page, timeout_seconds=180):
+def stage_schedule_in_modal(page, target_dt: datetime) -> bool:
+    """Opens LinkedIn's native schedule picker and configures target date/time."""
+    log.info(f"📅 Scheduling post for: {target_dt.strftime('%Y-%m-%d %I:%M %p')}...")
+    try:
+        sched_btn = page.locator(
+            "button[aria-label*='Schedule' i], button[aria-label*='schedule a post' i]"
+        ).first
+        if not sched_btn.is_visible(timeout=5000):
+            log.warning("Could not locate LinkedIn Schedule (clock) button in composer.")
+            return False
+
+        sched_btn.click()
+        time.sleep(1.5)
+
+        # Fill Date input (LinkedIn commonly expects MM/DD/YYYY or YYYY-MM-DD depending on browser locale)
+        date_input = page.locator(
+            "input[aria-label*='Date' i], input[placeholder*='Date' i], input[id*='date' i]"
+        ).first
+        if date_input.is_visible(timeout=4000):
+            date_str = target_dt.strftime("%m/%d/%Y")
+            date_input.click()
+            date_input.fill("")
+            date_input.fill(date_str)
+            date_input.press("Tab")
+            time.sleep(0.5)
+
+        # Fill / select Time
+        time_str_12h = target_dt.strftime("%I:%M %p").lstrip("0")
+        time_input = page.locator(
+            "input[aria-label*='Time' i], input[placeholder*='Time' i], input[id*='time' i]"
+        ).first
+        time_select = page.locator("select[aria-label*='Time' i], select[id*='time' i]").first
+        if time_select.is_visible(timeout=1500):
+            try:
+                time_select.select_option(label=time_str_12h)
+            except Exception:
+                pass
+        elif time_input.is_visible(timeout=1500):
+            time_input.click()
+            time_input.fill("")
+            time_input.fill(time_str_12h)
+            time_input.press("Enter")
+            time.sleep(0.5)
+
+        next_btn = page.locator("button:has-text('Next')").first
+        if next_btn.is_visible(timeout=4000) and next_btn.is_enabled():
+            next_btn.click()
+            time.sleep(1.5)
+            log.info("✅ Schedule date/time configured in composer.")
+            return True
+
+        log.warning("Schedule 'Next' button was not enabled; please verify the date/time in browser.")
+        return False
+    except Exception as e:
+        log.warning(f"Could not configure LinkedIn schedule automatically ({e}).")
+        return False
+
+
+def add_certification_to_profile(page, title: str, organizer: str, features: dict, review_mode: bool = True) -> bool:
+    """Opens LinkedIn Profile 'Add license or certification' modal and pre-fills extracted OCR metadata."""
+    log.info(f"🏅 Adding '{title}' to LinkedIn Profile → Licenses & Certifications...")
+    try:
+        page.goto("https://www.linkedin.com/in/me/edit/forms/certification/new/", wait_until="domcontentloaded")
+        time.sleep(3)
+
+        name_input = page.locator(
+            "input[id*='name' i], input[aria-label*='Name' i], input[placeholder*='Microsoft' i]"
+        ).first
+        if not name_input.is_visible(timeout=6000):
+            log.warning("Could not locate 'Name' field on Add Certification form.")
+            return False
+
+        name_input.click()
+        name_input.fill(title[:100])
+        time.sleep(0.4)
+
+        if organizer:
+            org_input = page.locator(
+                "input[id*='company' i], input[id*='organization' i], input[aria-label*='Issuing organization' i]"
+            ).first
+            if org_input.is_visible(timeout=3000):
+                org_input.click()
+                org_input.fill(organizer[:100])
+                time.sleep(1.2)
+                # Try picking first LinkedIn company typeahead option if offered
+                option = page.locator("div[role='listbox'] div[role='option']").first
+                try:
+                    if option.is_visible(timeout=1500):
+                        option.click()
+                        time.sleep(0.3)
+                except Exception:
+                    pass
+
+        issue_month = features.get("issue_month") if features else None
+        issue_year = features.get("issue_year") if features else None
+
+        if issue_month:
+            month_sel = page.locator("select[id*='start' i][id*='month' i], select[aria-label*='Month' i]").first
+            try:
+                if month_sel.is_visible(timeout=1500):
+                    month_sel.select_option(str(issue_month))
+            except Exception:
+                pass
+
+        if issue_year:
+            year_sel = page.locator("select[id*='start' i][id*='year' i], select[aria-label*='Year' i]").first
+            try:
+                if year_sel.is_visible(timeout=1500):
+                    year_sel.select_option(str(issue_year))
+            except Exception:
+                pass
+
+        cred_id = features.get("credential_id") if features else None
+        if cred_id:
+            cid_input = page.locator("input[id*='licenseNumber' i], input[aria-label*='Credential ID' i]").first
+            try:
+                if cid_input.is_visible(timeout=1500):
+                    cid_input.fill(cred_id)
+            except Exception:
+                pass
+
+        cred_url = features.get("credential_url") if features else None
+        if cred_url:
+            curl_input = page.locator("input[id*='url' i], input[aria-label*='Credential URL' i]").first
+            try:
+                if curl_input.is_visible(timeout=1500):
+                    curl_input.fill(cred_url)
+            except Exception:
+                pass
+
+        save_btn = page.locator("button:has-text('Save')").first
+        if review_mode:
+            print("\n" + "=" * 55)
+            print(f"🏅 PROFILE CERTIFICATION STAGED FOR: {title}")
+            print("👉 Review the organization/date fields and click 'Save' in the browser,")
+            print("   or press [Enter] in console to save automatically (or [s] to skip).")
+            print("=" * 55)
+            action = wait_for_user_approval_or_publish(page, primary_label="Save", allow_regen=False)
+            if action == "published_in_browser":
+                return True
+            elif action == "post" and save_btn.is_visible(timeout=2000):
+                save_btn.click()
+                time.sleep(2.5)
+                return True
+            else:
+                dismiss_modal(page)
+                return False
+        else:
+            if save_btn.is_visible(timeout=3000) and save_btn.is_enabled():
+                save_btn.click()
+                time.sleep(2.5)
+                log.info(f"✅ Added '{title}' to LinkedIn Profile Certifications.")
+                return True
+    except Exception as e:
+        log.warning(f"Could not add certification to profile ({e}).")
+    return False
+
+
+def wait_for_user_approval_or_publish(page, primary_label: str = "Post", allow_regen: bool = True, timeout_seconds: int = 180):
     print("👉 Options:")
-    print("   [Enter] in console (OR click blue 'Post' in browser) -> Publish")
-    print("   [s] in console -> Skip this post")
+    print(f"   [Enter] in console (OR click blue '{primary_label}' in browser) -> Confirm")
+    if allow_regen:
+        print("   [r] in console -> Regenerate caption style")
+    print("   [s] in console -> Skip")
     print("   [q] in console -> Quit script")
 
-    post_btn = page.locator("button:has-text('Post')").first
+    post_btn = page.locator(f"button:has-text('{primary_label}')").first
     start_time = time.time()
     time.sleep(1)
 
     while time.time() - start_time < timeout_seconds:
         try:
             if not post_btn.is_visible():
-                log.info("Detected post published directly in browser window!")
+                log.info(f"Detected '{primary_label}' completed directly in browser window!")
                 return "published_in_browser"
         except Exception:
             return "published_in_browser"
@@ -702,6 +1183,8 @@ def wait_for_user_approval_or_publish(page, timeout_seconds=180):
             ch = msvcrt.getch()
             if ch in (b'\r', b'\n'):
                 return "post"
+            elif allow_regen and ch in (b'r', b'R'):
+                return "regen"
             elif ch in (b's', b'S'):
                 return "skip"
             elif ch in (b'q', b'Q'):
@@ -746,18 +1229,38 @@ def launch_browser_context(p):
     raise RuntimeError("Failed to launch browser.")
 
 
-def mark_item_as_posted(item: BatchItem, title: str, posted_log: dict, cert_dir: Path):
-    """Records files in log and moves them to certificates/posted/ to permanently prevent duplicates."""
+def mark_item_as_posted(
+    item: BatchItem,
+    title: str,
+    posted_log: dict,
+    cert_dir: Path,
+    scheduled_for: str = None,
+    added_to_profile: bool = False,
+):
+    """Records files + SHA-256 hashes in posted_log.json and moves them to certificates/posted/."""
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     posted_folder = cert_dir / "posted"
     posted_folder.mkdir(parents=True, exist_ok=True)
 
     for file_path in item.files:
         filename = file_path.name
-        posted_log[filename] = {
+        try:
+            file_hash = compute_file_hash(file_path)
+        except Exception:
+            file_hash = None
+
+        entry = {
             "timestamp": timestamp,
-            "title": title
+            "title": title,
         }
+        if file_hash:
+            entry["sha256"] = file_hash
+        if scheduled_for:
+            entry["scheduled_for"] = scheduled_for
+        if added_to_profile:
+            entry["added_to_profile"] = True
+
+        posted_log[filename] = entry
         dest = posted_folder / filename
         if dest.exists():
             dest.unlink()
@@ -781,25 +1284,21 @@ def mark_item_as_posted(item: BatchItem, title: str, posted_log: dict, cert_dir:
 def build_queue(cert_dir: Path, posted_log: dict, bundle_all: bool = False) -> list[BatchItem]:
     """
     Intelligently builds the posting queue:
-    1. If bundle_all is True: bundles all loose files together.
+    1. Checks both filenames AND SHA-256 content hashes to skip duplicates.
     2. Subfolders inside certificates/ are bundled.
-    3. For all loose unposted files:
-       - Runs OCR feature extraction.
-       - Compares certificates pairwise:
-         - Same event name, or >50% word similarity with same institution:
-           -> AUTOMATICALLY CLUSTERS THEM AS A BUNDLE ITEM!
-         - Non-matching files:
-           -> Kept as INDIVIDUAL posts!
+    3. If bundle_all is True: bundles all loose files together.
+    4. Otherwise auto-clusters related loose files via OCR similarity.
     """
     queue = []
-    posted_folder = cert_dir / "posted"
+    backfill_posted_hashes(cert_dir, posted_log)
+    known_hashes = get_known_hashes(posted_log)
 
     # 1. Check for manual subfolders
     for item in cert_dir.iterdir():
         if item.is_dir() and item.name.lower() != "posted":
             folder_files = [
                 f for f in item.iterdir()
-                if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS and f.name not in posted_log
+                if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS and not is_file_posted(f, posted_log, known_hashes)
             ]
             if folder_files:
                 queue.append(BatchItem(
@@ -812,7 +1311,7 @@ def build_queue(cert_dir: Path, posted_log: dict, bundle_all: bool = False) -> l
     # 2. Check for loose files
     loose_files = [
         f for f in cert_dir.iterdir()
-        if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS and f.name not in posted_log
+        if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS and not is_file_posted(f, posted_log, known_hashes)
     ]
 
     if not loose_files:
@@ -897,12 +1396,24 @@ def main():
     parser.add_argument("--bundle", action="store_true", help="Post all certificates in the folder TOGETHER in a single post")
     parser.add_argument("--auto", action="store_true", help="Post automatically without asking for manual confirmation per certificate")
     parser.add_argument("--delay", type=int, help="Delay in seconds between posts in auto mode")
+    parser.add_argument("--schedule", action="store_true", help="Schedule posts on LinkedIn (1 per interval days) instead of publishing immediately")
+    parser.add_argument("--schedule-hour", type=int, help="Hour of day (0-23) for scheduled posts (default: 9)")
+    parser.add_argument("--schedule-days", type=int, help="Days between scheduled posts (default: 1)")
+    parser.add_argument("--add-profile", action="store_true", help="Also add each credential to Profile -> Licenses & Certifications")
+    parser.add_argument("--ai", action="store_true", help="Use Gemini AI to polish captions (requires GEMINI_API_KEY or config key)")
+    parser.add_argument("--tone", choices=["professional", "concise", "storytelling"], help="Caption tone style")
     parser.add_argument("--dir", type=str, help="Custom folder containing certificates")
     args = parser.parse_args()
 
     config = load_config()
     review_mode = not args.auto if args.auto else config.get("review_mode", True)
     delay_between_posts = args.delay if args.delay else config.get("delay_between_posts_seconds", 45)
+    schedule_mode = args.schedule
+    schedule_hour = args.schedule_hour if args.schedule_hour is not None else config.get("schedule_hour", 9)
+    schedule_days = args.schedule_days if args.schedule_days is not None else config.get("schedule_interval_days", 1)
+    add_profile_mode = args.add_profile or config.get("add_to_profile", False)
+    use_ai = args.ai or config.get("ai_enabled", False)
+    active_tone = args.tone or config.get("ai_tone", "professional")
     
     cert_dir_str = args.dir if args.dir else config.get("certificates_dir", "./certificates")
     cert_dir = Path(cert_dir_str)
@@ -923,7 +1434,7 @@ def main():
     print(f"📁 Certificates folder: {cert_dir}")
     print(f"📊 Items in queue: {len(queue)}")
     for i, itm in enumerate(queue, 1):
-        detected_t, _ = generate_post_content_for_item(itm, config, custom_captions)
+        detected_t, _ = generate_post_content_for_item(itm, config, custom_captions, use_ai=use_ai, tone=active_tone)
         file_list = ", ".join([f.name for f in itm.files])
         print(f"   [{i}] {itm.name} ({len(itm.files)} file(s): {file_list})")
         print(f"       📌 Title: {detected_t}")
@@ -948,7 +1459,14 @@ def main():
         print("👉 Drop new certificate files (or a folder with multiple certificates) and run again anytime!\n")
         return
 
-    print(f"⚙️ Mode: {'Manual Review per Post' if review_mode else f'Auto-Posting ({delay_between_posts}s delay)'}")
+    mode_parts = ["Manual Review" if review_mode else f"Auto ({delay_between_posts}s delay)"]
+    if schedule_mode:
+        mode_parts.append(f"Native Schedule (+{schedule_days}d @ {schedule_hour:02d}:00)")
+    if add_profile_mode:
+        mode_parts.append("Add to Profile")
+    if use_ai:
+        mode_parts.append(f"AI Polish ({active_tone})")
+    print("⚙️ Mode: " + " | ".join(mode_parts))
 
     with sync_playwright() as p:
         log.info("Launching browser window...")
@@ -959,7 +1477,11 @@ def main():
             wait_for_user_login(page)
 
             for idx, item in enumerate(queue, start=1):
-                title, caption = generate_post_content_for_item(item, config, custom_captions)
+                title, caption = generate_post_content_for_item(
+                    item, config, custom_captions, use_ai=use_ai, tone=active_tone
+                )
+                first_feat = getattr(item, "features", [{}])[0] if getattr(item, "features", None) else {}
+                organizer = first_feat.get("institution")
 
                 print(f"\n" + "-" * 55)
                 print(f"[{idx}/{len(queue)}] Preparing: {item.name}")
@@ -981,49 +1503,81 @@ def main():
                 except Exception as e:
                     log.error(f"Error entering caption: {e}")
 
+                scheduled_for_str = None
+                primary_btn_label = "Post"
+                if schedule_mode:
+                    base_day = datetime.now().replace(hour=schedule_hour, minute=0, second=0, microsecond=0)
+                    target_dt = base_day + timedelta(days=idx * max(1, schedule_days))
+                    if stage_schedule_in_modal(page, target_dt):
+                        scheduled_for_str = target_dt.strftime("%Y-%m-%d %H:%M")
+                        primary_btn_label = "Schedule"
+
                 published = False
 
                 if review_mode:
-                    print("\n" + "=" * 55)
-                    print(f"👀 POST & CAPTION STAGED IN BROWSER FOR: {item.name}")
-                    print("📝 Caption preview:")
-                    print(caption)
-                    print("=" * 55)
-                    print("💡 Tip: You can click the blue 'Post' button directly in the browser, or press [Enter] here.")
-                    action = wait_for_user_approval_or_publish(page)
+                    while True:
+                        print("\n" + "=" * 55)
+                        print(f"👀 POST & CAPTION STAGED IN BROWSER FOR: {item.name}")
+                        if scheduled_for_str:
+                            print(f"📅 Scheduled Target: {scheduled_for_str}")
+                        print("📝 Caption preview:")
+                        print(caption)
+                        print("=" * 55)
+                        print(f"💡 Tip: Click the blue '{primary_btn_label}' button in the browser, or press [Enter] here.")
+                        action = wait_for_user_approval_or_publish(page, primary_label=primary_btn_label)
 
-                    if action == "quit":
-                        log.info("User requested quit. Exiting...")
-                        dismiss_modal(page)
-                        break
-                    elif action == "skip":
-                        log.info(f"Skipping {item.name}...")
-                        dismiss_modal(page)
-                        time.sleep(2)
-                        page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded")
-                        continue
-                    elif action == "published_in_browser":
-                        published = True
-                    elif action == "post":
-                        log.info("Publishing post now...")
-                        if click_post_button(page):
+                        if action == "regen":
+                            _, caption = generate_post_content_for_item(
+                                item, config, custom_captions, use_ai=use_ai, tone=active_tone
+                            )
+                            set_post_text(page, caption)
+                            continue
+                        elif action == "quit":
+                            log.info("User requested quit. Exiting...")
+                            dismiss_modal(page)
+                            return
+                        elif action == "skip":
+                            log.info(f"Skipping {item.name}...")
+                            dismiss_modal(page)
+                            time.sleep(2)
+                            page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded")
+                            break
+                        elif action == "published_in_browser":
                             published = True
-                        else:
-                            log.error("Failed to click Post button automatically.")
+                            break
+                        elif action == "post":
+                            log.info(f"Submitting '{primary_btn_label}' now...")
+                            if click_post_button(page, button_text=primary_btn_label):
+                                published = True
+                            else:
+                                log.error(f"Failed to click {primary_btn_label} button automatically.")
+                            break
                 else:
-                    log.info("Auto-publishing post...")
-                    if click_post_button(page):
+                    log.info(f"Auto-submitting ({primary_btn_label})...")
+                    if click_post_button(page, button_text=primary_btn_label):
                         published = True
 
                 if published:
-                    log.info(f"✅ Successfully Published: {item.name}")
-                    mark_item_as_posted(item, title, posted_log, cert_dir)
+                    added_profile = False
+                    if add_profile_mode:
+                        added_profile = add_certification_to_profile(
+                            page, title=title, organizer=organizer, features=first_feat, review_mode=review_mode
+                        )
+
+                    action_verb = "Scheduled" if scheduled_for_str else "Published"
+                    log.info(f"✅ Successfully {action_verb}: {item.name}")
+                    mark_item_as_posted(
+                        item, title, posted_log, cert_dir,
+                        scheduled_for=scheduled_for_str,
+                        added_to_profile=added_profile,
+                    )
 
                     if idx < len(queue):
                         next_item = queue[idx].name
                         if not review_mode:
-                            log.info(f"⏳ Waiting {delay_between_posts}s before next post: {next_item}...")
-                            time.sleep(delay_between_posts)
+                            wait_s = 5 if schedule_mode else delay_between_posts
+                            log.info(f"⏳ Waiting {wait_s}s before next post: {next_item}...")
+                            time.sleep(wait_s)
                         else:
                             log.info(f"⏳ Success! Staging next post ({idx+1}/{len(queue)}: {next_item}) in 4s...")
                             time.sleep(4)
